@@ -714,6 +714,27 @@ async def _drain(state: "ServerState") -> None:
             await _publish_linked_terminal_outcome(state, job)
             await store_io(persist, state)
             await asyncio.sleep(0)  # yield so polls stay responsive
+    except asyncio.CancelledError as exc:
+        # Shutdown drain expiry cancels this worker while a job may be
+        # ``running``. Record the interruption and persist before re-raising so
+        # the job does not remain ``running`` in memory or on disk.
+        for running in state.curation_jobs:
+            if running.status != "running":
+                continue
+            _LOG.warning(
+                "curation job %s (%s) interrupted by cancellation during shutdown",
+                running.id,
+                running.kind,
+            )
+            running.status = "error"
+            running.error = "interrupted: worker task cancelled during shutdown drain"
+            running.progress = "error"
+            running.finished_at = time.time()
+            if running.kind == "reconcile-propose":
+                running.result = {"outcome": _reconcile_failure_outcome(running, exc)}
+            await _publish_linked_terminal_outcome(state, running)
+            await store_io(persist, state)
+        raise
     finally:
         state.curation_worker_active = False
         if getattr(state, "curation_worker_task", None) is asyncio.current_task():
