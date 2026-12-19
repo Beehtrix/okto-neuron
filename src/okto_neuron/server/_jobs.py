@@ -154,6 +154,10 @@ class CurationJob:
     # force when the job started (``None`` = watchdog off).
     last_progress_at: float | None = None
     stall_after_s: float | None = None
+    # A cancelled non-resumable job may exit before its runner thread cleans up.
+    # Persist this marker so startup recovery still runs when the public status
+    # has already been made terminal.
+    recovery_pending: bool = False
 
     @property
     def elapsed_s(self) -> float | None:
@@ -319,29 +323,34 @@ def rehydrate_jobs(state: "ServerState") -> None:
             job.error = _SWEEP_NOT_RESUMED_REASON
             job.finished_at = time.time()
             swept.append(job)
-        elif job.status == "running":
+        elif job.kind in _NON_RESUMABLE_ON_RESTART_KINDS and (
+            job.status == "running" or job.recovery_pending
+        ):
             changed = True
-            if job.kind in _NON_RESUMABLE_ON_RESTART_KINDS:
-                recovery_note: str | None = None
-                recovery = _INTERRUPTED_RECOVERY.get(job.kind)
-                if recovery is not None:
-                    try:
-                        recovery_note = recovery(state, job)
-                    except Exception as exc:  # noqa: BLE001 - retain terminal evidence
-                        recovery_note = f"interrupted recovery failed: {type(exc).__name__}: {exc}"
-                job.status = "error"
-                job.progress = "error"
+            recovery_note: str | None = None
+            recovery = _INTERRUPTED_RECOVERY.get(job.kind)
+            if recovery is not None:
+                try:
+                    recovery_note = recovery(state, job)
+                except Exception as exc:  # noqa: BLE001 - retain terminal evidence
+                    recovery_note = f"interrupted recovery failed: {type(exc).__name__}: {exc}"
+            if job.status == "running" or not job.error:
                 job.error = (
                     "job interrupted by process restart; inspect retained state "
                     "and submit a new job explicitly"
                 )
-                if recovery_note:
-                    job.error = f"{job.error}; {recovery_note}"
+            job.status = "error"
+            job.progress = "error"
+            if recovery_note:
+                job.error = f"{job.error}; {recovery_note}"
+            if job.finished_at is None:
                 job.finished_at = time.time()
-            else:
-                job.status = "queued"
-                job.started_at = None
-                job.progress = ""
+            job.recovery_pending = False
+        elif job.status == "running":
+            changed = True
+            job.status = "queued"
+            job.started_at = None
+            job.progress = ""
         restored.append(job)
     state.curation_jobs = restored
     if changed:
@@ -730,6 +739,11 @@ async def _drain(state: "ServerState") -> None:
             running.error = "interrupted: worker task cancelled during shutdown drain"
             running.progress = "error"
             running.finished_at = time.time()
+            if (
+                running.kind in _NON_RESUMABLE_ON_RESTART_KINDS
+                and running.kind in _INTERRUPTED_RECOVERY
+            ):
+                running.recovery_pending = True
             if running.kind == "reconcile-propose":
                 running.result = {"outcome": _reconcile_failure_outcome(running, exc)}
             await _publish_linked_terminal_outcome(state, running)
